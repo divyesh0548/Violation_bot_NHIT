@@ -34,6 +34,7 @@ DB_USER = get_env("AUTOMATION_DB_USER")
 DB_PASSWORD = get_env("AUTOMATION_DB_PASSWORD")
 
 # Selenium Grid / web scraping controls (.env)
+WEB_SCRAPING_ENABLED = get_env_bool("WEB_SCRAPING_ENABLED", False)
 SELENIUM_PROCESSING = get_env_bool("SELENIUM_PROCESSING", True)
 SELENIUM_AUTO_MANAGE_NODES = get_env_bool("SELENIUM_AUTO_MANAGE_NODES", True)
 SELENIUM_NODE_STARTUP_TIMEOUT = get_env_int("SELENIUM_NODE_STARTUP_TIMEOUT", 90)
@@ -239,7 +240,9 @@ class VRNProcessingAutomation:
 
         try:
             print("  Running VRN processing script...")
-            if SELENIUM_PROCESSING:
+            if not WEB_SCRAPING_ENABLED:
+                print("  [LOG] Web scraping is DISABLED — using checkpostmaster data only")
+            elif SELENIUM_PROCESSING:
                 print("  [LOG] Selenium Grid web-scraping is ENABLED (parallel)")
                 print("  [LOG] Output will be streamed in real-time below:")
                 print("  [LOG] Web-scraping progress will be visible here")
@@ -250,19 +253,23 @@ class VRNProcessingAutomation:
             print("  " + "-" * 70)
 
             # Start Grid nodes before scraping (auto-removed in finally)
-            try:
-                started_nodes = self._start_selenium_grid()
-            except Exception as grid_err:
-                print(f"  [ERROR] Selenium Grid setup failed: {grid_err}")
-                if SELENIUM_PROCESSING:
-                    # Fail this run so the record can retry; do not proceed without Grid
-                    return False
+            if WEB_SCRAPING_ENABLED:
+                try:
+                    started_nodes = self._start_selenium_grid()
+                except Exception as grid_err:
+                    print(f"  [ERROR] Selenium Grid setup failed: {grid_err}")
+                    if SELENIUM_PROCESSING:
+                        # Fail this run so the record can retry; do not proceed without Grid
+                        return False
+            else:
+                print("  [GRID] Skipped because WEB_SCRAPING_ENABLED=false")
 
             # Change to working directory for script execution
             os.chdir(self.working_dir)
 
             # Ensure child process sees current Selenium flags
             child_env = os.environ.copy()
+            child_env["WEB_SCRAPING_ENABLED"] = "true" if WEB_SCRAPING_ENABLED else "false"
             child_env["SELENIUM_PROCESSING"] = "true" if SELENIUM_PROCESSING else "false"
 
             # Execute vrn_main.py with real-time output streaming
@@ -549,7 +556,7 @@ class VRNProcessingAutomation:
                     AND file_status = 1
                     AND timestamp IS NOT NULL
                     AND timestamp::text != ''
-                    AND (timestamp AT TIME ZONE 'Asia/Kolkata') > NOW() - INTERVAL '108 hours'
+                    AND (timestamp AT TIME ZONE 'Asia/Kolkata') > NOW() - INTERVAL '180 hours'
                     ORDER BY id ASC
                 """
                 cursor.execute(query)
@@ -981,85 +988,85 @@ class VRNProcessingAutomation:
                     try:
                         # Step 1: Download file
                         print("\n  STEP 1: Downloading file...")
-                        url_path = urlparse(vrn_url).path
-                        _, ext = os.path.splitext(url_path)
-                        temp_filename = os.path.join(
-                            self.working_dir,
-                            f"vrn_temp_{record_id}{ext}"
-                        )
+                        # url_path = urlparse(vrn_url).path
+                        # _, ext = os.path.splitext(url_path)
+                        # temp_filename = os.path.join(
+                        #     self.working_dir,
+                        #     f"vrn_temp_{record_id}{ext}"
+                        # )
 
-                        if not self.download_file_from_s3(vrn_url, temp_filename):
-                            self.update_database(record_id, file_status=0)
-                            continue
+                        # if not self.download_file_from_s3(vrn_url, temp_filename):
+                        #     self.update_database(record_id, file_status=0)
+                        #     continue
 
-                        # 2. Rename to vrn_file.xlsx
-                        print("\n  STEP 2: Renaming file...")
-                        if not self.rename_to_vrn_file(temp_filename):
-                            self.update_database(record_id, file_status=0)
-                            continue
+                        # # 2. Rename to vrn_file.xlsx
+                        # print("\n  STEP 2: Renaming file...")
+                        # if not self.rename_to_vrn_file(temp_filename):
+                        #     self.update_database(record_id, file_status=0)
+                        #     continue
 
-                        # Step 3: Run VRN processing script
-                        print("\n  STEP 3: Running VRN processing script...")
-                        script_result = self.run_vrn_main_script()
+                        # # Step 3: Run VRN processing script
+                        # print("\n  STEP 3: Running VRN processing script...")
+                        # script_result = self.run_vrn_main_script()
 
-                        if script_result == "timeout":
-                            # Timeout occurred - web-scraping incomplete
-                            # Don't mark as failed, leave as pending for retry
-                            print("\n  [WARNING] Processing incomplete due to timeout")
-                            print("  [INFO] Record will remain pending and be retried in next iteration")
-                            print("  [INFO] Skipping remaining steps (Steps 4-7) as workflow depends on web-scraping data")
-                            self.cleanup_working_files()
-                            continue  # Skip to next record, this one will be retried
-                        elif not script_result:
-                            # Script failed (not timeout)
-                            self.update_database(record_id, file_status=0)
-                            self.cleanup_working_files()
-                            continue
+                        # if script_result == "timeout":
+                        #     # Timeout occurred - web-scraping incomplete
+                        #     # Don't mark as failed, leave as pending for retry
+                        #     print("\n  [WARNING] Processing incomplete due to timeout")
+                        #     print("  [INFO] Record will remain pending and be retried in next iteration")
+                        #     print("  [INFO] Skipping remaining steps (Steps 4-7) as workflow depends on web-scraping data")
+                        #     self.cleanup_working_files()
+                        #     continue  # Skip to next record, this one will be retried
+                        # elif not script_result:
+                        #     # Script failed (not timeout)
+                        #     self.update_database(record_id, file_status=0)
+                        #     self.cleanup_working_files()
+                        #     continue
 
-                        # Step 4: Rename output file
-                        print("\n  STEP 4: Renaming output file...")
-                        new_filename, final_filename = self.rename_output_file(str(date), shift)
-                        if not new_filename:
-                            self.update_database(record_id, file_status=0)
-                            self.cleanup_working_files()
-                            continue
+                        # # Step 4: Rename output file
+                        # print("\n  STEP 4: Renaming output file...")
+                        # new_filename, final_filename = self.rename_output_file(str(date), shift)
+                        # if not new_filename:
+                        #     self.update_database(record_id, file_status=0)
+                        #     self.cleanup_working_files()
+                        #     continue
 
-                        # Step 5: Upload to S3
-                        print("\n  STEP 5: Uploading to S3...")
-                        output_file_path = os.path.join(self.output_dir, new_filename)
-                        s3_url = self.upload_to_s3_wrapper(
-                            file_path=output_file_path,
-                            entity_name=entity_name,
-                            file_type="vrn_validated",
-                            shift=shift
-                        )
-                        output_final_file_path = os.path.join(self.output_dir, final_filename)
-                        s3_final_url = self.upload_to_s3_wrapper(
-                            file_path=output_final_file_path,
-                            entity_name=entity_name,
-                            file_type="vrn_final",
-                            shift=shift
-                        )
+                        # # Step 5: Upload to S3
+                        # print("\n  STEP 5: Uploading to S3...")
+                        # output_file_path = os.path.join(self.output_dir, new_filename)
+                        # s3_url = self.upload_to_s3_wrapper(
+                        #     file_path=output_file_path,
+                        #     entity_name=entity_name,
+                        #     file_type="vrn_validated",
+                        #     shift=shift
+                        # )
+                        # output_final_file_path = os.path.join(self.output_dir, final_filename)
+                        # s3_final_url = self.upload_to_s3_wrapper(
+                        #     file_path=output_final_file_path,
+                        #     entity_name=entity_name,
+                        #     file_type="vrn_final",
+                        #     shift=shift
+                        # )
 
-                        if not s3_url or not s3_final_url:
-                            self.update_database(record_id, file_status=0)
-                            self.cleanup_working_files()
-                            continue
+                        # if not s3_url or not s3_final_url:
+                        #     self.update_database(record_id, file_status=0)
+                        #     self.cleanup_working_files()
+                        #     continue
 
-                        # Delete output file after successful S3 upload
-                        print("\n  Cleaning up output file (already uploaded to S3)...")
-                        self.cleanup_output_file(output_file_path)
+                        # # Delete output file after successful S3 upload
+                        # print("\n  Cleaning up output file (already uploaded to S3)...")
+                        # self.cleanup_output_file(output_file_path)
 
-                        # Step 6: Update database with success
-                        print("\n  STEP 6: Updating database...")
-                        if self.update_database(record_id, file_status=1, file_link=s3_url, final_file_link=s3_final_url):
-                            print(f"  [OK] Record ID {record_id} processed successfully!")
-                        else:
-                            print(f"  [ERROR] Database update failed for Record ID {record_id}")
+                        # # Step 6: Update database with success
+                        # print("\n  STEP 6: Updating database...")
+                        # if self.update_database(record_id, file_status=1, file_link=s3_url, final_file_link=s3_final_url):
+                        #     print(f"  [OK] Record ID {record_id} processed successfully!")
+                        # else:
+                        #     print(f"  [ERROR] Database update failed for Record ID {record_id}")
 
-                        # Step 7: Cleanup
-                        print("\n  STEP 7: Cleaning up...")
-                        self.cleanup_working_files()
+                        # # Step 7: Cleanup
+                        # print("\n  STEP 7: Cleaning up...")
+                        # self.cleanup_working_files()
 
                         # Step 8: Check for pending emails after each file is processed
                         print("\n  STEP 8: Checking for pending emails...")
@@ -1132,6 +1139,7 @@ if __name__ == "__main__":
 
     print("=" * 80)
     print("VRN AUTOMATION CONFIG")
+    print(f"  WEB_SCRAPING_ENABLED    = {WEB_SCRAPING_ENABLED}")
     print(f"  SELENIUM_PROCESSING      = {SELENIUM_PROCESSING}")
     print(f"  SELENIUM_AUTO_MANAGE_NODES = {SELENIUM_AUTO_MANAGE_NODES}")
     print(f"  MAX_SELENIUM_GRID_NODES  = {MAX_SELENIUM_GRID_NODES}")

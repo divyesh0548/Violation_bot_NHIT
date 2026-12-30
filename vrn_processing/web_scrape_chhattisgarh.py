@@ -1,4 +1,5 @@
 import time
+import math
 import pandas as pd
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
@@ -27,6 +28,7 @@ DB_NAME = get_env("LOOKUP_DB_NAME")
 DB_USER = get_env("LOOKUP_DB_USER")
 DB_PASSWORD = get_env("LOOKUP_DB_PASSWORD")
 
+WEB_SCRAPING_ENABLED = get_env_bool("WEB_SCRAPING_ENABLED", False)
 SELENIUM_PROCESSING = get_env_bool("SELENIUM_PROCESSING", True)
 SELENIUM_REMOTE_URL = get_env("SELENIUM_REMOTE_URL", "http://localhost:4444/wd/hub")
 MAX_SELENIUM_GRID_NODES = get_env_int("MAX_SELENIUM_GRID_NODES", 14)
@@ -490,7 +492,7 @@ def restart_browser_and_continue(driver):
 def insert_vehicle_to_checkpost(cursor, veh_reg_no, weight):
     """Insert or update a single vehicle record into appropriate table based on weight.
     
-    - If weight < 100: Insert/Update into capacity_vehicle_numbers table
+    - If 0 < weight < 100: Insert/Update into capacity_vehicle_numbers table
     - If weight >= 100: Insert/Update into checkpostmaster table
     
     If vehicle exists in checkpostmaster, update its weight.
@@ -504,6 +506,11 @@ def insert_vehicle_to_checkpost(cursor, veh_reg_no, weight):
         try:
             weight_value = float(weight)
         except (TypeError, ValueError):
+            return False, f"Invalid weight: {weight}", None
+
+        # Zero and non-finite weights are invalid. Reject them before querying
+        # or modifying either table so they can never be persisted.
+        if not math.isfinite(weight_value) or weight_value <= 0:
             return False, f"Invalid weight: {weight}", None
 
         # First, check if vehicle exists in checkpostmaster (regardless of target table)
@@ -888,7 +895,9 @@ def scrape_vehicle_weights(df_input):
 
     print("=" * 80)
     print("STARTING VEHICLE WEIGHT LOOKUP AND SCRAPING (CHHATTISGARH)")
-    if SELENIUM_PROCESSING:
+    if not WEB_SCRAPING_ENABLED:
+        print("Mode: Web scraping disabled (using checkpostmaster data only)")
+    elif SELENIUM_PROCESSING:
         print(f"Mode: Selenium Grid (parallel, max nodes={MAX_SELENIUM_GRID_NODES})")
     else:
         print("Mode: Local Chrome (sequential, no Grid)")
@@ -963,6 +972,11 @@ def scrape_vehicle_weights(df_input):
         conn.close()
     except Exception:
         pass
+
+    if not WEB_SCRAPING_ENABLED:
+        print("\n[OK] Web scraping disabled by WEB_SCRAPING_ENABLED=false")
+        print("[OK] Continuing with valid vehicle weights found in checkpostmaster")
+        return df
 
     def is_empty_weight(weight):
         if pd.isna(weight):
