@@ -848,7 +848,7 @@ class VRNProcessingAutomation:
                         AND entity_name IN ({placeholders})
                         AND timestamp IS NOT NULL
                         AND timestamp::text != ''
-                        AND (timestamp AT TIME ZONE 'Asia/Kolkata') > NOW() - INTERVAL '90 hours'
+                        AND (timestamp AT TIME ZONE 'Asia/Kolkata') > NOW() - INTERVAL '360 hours'
                         ORDER BY id ASC
                     """
                     # AND timestamp < NOW() - INTERVAL '10 hours'
@@ -988,85 +988,85 @@ class VRNProcessingAutomation:
                     try:
                         # Step 1: Download file
                         print("\n  STEP 1: Downloading file...")
-                        # url_path = urlparse(vrn_url).path
-                        # _, ext = os.path.splitext(url_path)
-                        # temp_filename = os.path.join(
-                        #     self.working_dir,
-                        #     f"vrn_temp_{record_id}{ext}"
-                        # )
+                        url_path = urlparse(vrn_url).path
+                        _, ext = os.path.splitext(url_path)
+                        temp_filename = os.path.join(
+                            self.working_dir,
+                            f"vrn_temp_{record_id}{ext}"
+                        )
 
-                        # if not self.download_file_from_s3(vrn_url, temp_filename):
-                        #     self.update_database(record_id, file_status=0)
-                        #     continue
+                        if not self.download_file_from_s3(vrn_url, temp_filename):
+                            self.update_database(record_id, file_status=0)
+                            continue
 
-                        # # 2. Rename to vrn_file.xlsx
-                        # print("\n  STEP 2: Renaming file...")
-                        # if not self.rename_to_vrn_file(temp_filename):
-                        #     self.update_database(record_id, file_status=0)
-                        #     continue
+                        # 2. Rename to vrn_file.xlsx
+                        print("\n  STEP 2: Renaming file...")
+                        if not self.rename_to_vrn_file(temp_filename):
+                            self.update_database(record_id, file_status=0)
+                            continue
 
-                        # # Step 3: Run VRN processing script
-                        # print("\n  STEP 3: Running VRN processing script...")
-                        # script_result = self.run_vrn_main_script()
+                        # Step 3: Run VRN processing script
+                        print("\n  STEP 3: Running VRN processing script...")
+                        script_result = self.run_vrn_main_script()
 
-                        # if script_result == "timeout":
-                        #     # Timeout occurred - web-scraping incomplete
-                        #     # Don't mark as failed, leave as pending for retry
-                        #     print("\n  [WARNING] Processing incomplete due to timeout")
-                        #     print("  [INFO] Record will remain pending and be retried in next iteration")
-                        #     print("  [INFO] Skipping remaining steps (Steps 4-7) as workflow depends on web-scraping data")
-                        #     self.cleanup_working_files()
-                        #     continue  # Skip to next record, this one will be retried
-                        # elif not script_result:
-                        #     # Script failed (not timeout)
-                        #     self.update_database(record_id, file_status=0)
-                        #     self.cleanup_working_files()
-                        #     continue
+                        if script_result == "timeout":
+                            # Timeout occurred - web-scraping incomplete
+                            # Don't mark as failed, leave as pending for retry
+                            print("\n  [WARNING] Processing incomplete due to timeout")
+                            print("  [INFO] Record will remain pending and be retried in next iteration")
+                            print("  [INFO] Skipping remaining steps (Steps 4-7) as workflow depends on web-scraping data")
+                            self.cleanup_working_files()
+                            continue  # Skip to next record, this one will be retried
+                        elif not script_result:
+                            # Script failed (not timeout)
+                            self.update_database(record_id, file_status=0)
+                            self.cleanup_working_files()
+                            continue
 
-                        # # Step 4: Rename output file
-                        # print("\n  STEP 4: Renaming output file...")
-                        # new_filename, final_filename = self.rename_output_file(str(date), shift)
-                        # if not new_filename:
-                        #     self.update_database(record_id, file_status=0)
-                        #     self.cleanup_working_files()
-                        #     continue
+                        # Step 4: Rename output file
+                        print("\n  STEP 4: Renaming output file...")
+                        new_filename, final_filename = self.rename_output_file(str(date), shift)
+                        if not new_filename:
+                            self.update_database(record_id, file_status=0)
+                            self.cleanup_working_files()
+                            continue
 
-                        # # Step 5: Upload to S3
-                        # print("\n  STEP 5: Uploading to S3...")
-                        # output_file_path = os.path.join(self.output_dir, new_filename)
-                        # s3_url = self.upload_to_s3_wrapper(
-                        #     file_path=output_file_path,
-                        #     entity_name=entity_name,
-                        #     file_type="vrn_validated",
-                        #     shift=shift
-                        # )
-                        # output_final_file_path = os.path.join(self.output_dir, final_filename)
-                        # s3_final_url = self.upload_to_s3_wrapper(
-                        #     file_path=output_final_file_path,
-                        #     entity_name=entity_name,
-                        #     file_type="vrn_final",
-                        #     shift=shift
-                        # )
+                        # Step 5: Upload to S3
+                        print("\n  STEP 5: Uploading to S3...")
+                        output_file_path = os.path.join(self.output_dir, new_filename)
+                        s3_url = self.upload_to_s3_wrapper(
+                            file_path=output_file_path,
+                            entity_name=entity_name,
+                            file_type="vrn_validated",
+                            shift=shift
+                        )
+                        output_final_file_path = os.path.join(self.output_dir, final_filename)
+                        s3_final_url = self.upload_to_s3_wrapper(
+                            file_path=output_final_file_path,
+                            entity_name=entity_name,
+                            file_type="vrn_final",
+                            shift=shift
+                        )
 
-                        # if not s3_url or not s3_final_url:
-                        #     self.update_database(record_id, file_status=0)
-                        #     self.cleanup_working_files()
-                        #     continue
+                        if not s3_url or not s3_final_url:
+                            self.update_database(record_id, file_status=0)
+                            self.cleanup_working_files()
+                            continue
 
-                        # # Delete output file after successful S3 upload
-                        # print("\n  Cleaning up output file (already uploaded to S3)...")
-                        # self.cleanup_output_file(output_file_path)
+                        # Delete output file after successful S3 upload
+                        print("\n  Cleaning up output file (already uploaded to S3)...")
+                        self.cleanup_output_file(output_file_path)
 
-                        # # Step 6: Update database with success
-                        # print("\n  STEP 6: Updating database...")
-                        # if self.update_database(record_id, file_status=1, file_link=s3_url, final_file_link=s3_final_url):
-                        #     print(f"  [OK] Record ID {record_id} processed successfully!")
-                        # else:
-                        #     print(f"  [ERROR] Database update failed for Record ID {record_id}")
+                        # Step 6: Update database with success
+                        print("\n  STEP 6: Updating database...")
+                        if self.update_database(record_id, file_status=1, file_link=s3_url, final_file_link=s3_final_url):
+                            print(f"  [OK] Record ID {record_id} processed successfully!")
+                        else:
+                            print(f"  [ERROR] Database update failed for Record ID {record_id}")
 
-                        # # Step 7: Cleanup
-                        # print("\n  STEP 7: Cleaning up...")
-                        # self.cleanup_working_files()
+                        # Step 7: Cleanup
+                        print("\n  STEP 7: Cleaning up...")
+                        self.cleanup_working_files()
 
                         # Step 8: Check for pending emails after each file is processed
                         print("\n  STEP 8: Checking for pending emails...")
