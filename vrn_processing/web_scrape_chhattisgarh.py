@@ -1,6 +1,10 @@
 import time
 import math
+import io
+import re
+import threading
 import pandas as pd
+import numpy as np
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
@@ -11,6 +15,12 @@ from selenium.common.exceptions import TimeoutException, WebDriverException
 import psycopg2
 from psycopg2 import extras
 from typing import Tuple
+from PIL import Image
+
+try:
+    from paddleocr import PaddleOCR
+except ImportError:
+    PaddleOCR = None
 
 try:
     from .env_loader import load_env_file, get_env, get_env_int, get_env_bool
@@ -95,8 +105,6 @@ def _build_chrome_options(minimal=False):
     if minimal:
         return options
 
-    options.add_argument("--disable-images")
-    options.add_argument("--blink-settings=imagesEnabled=false")
     options.add_argument("--disable-gpu")
     options.page_load_strategy = "normal"
     options.add_argument("--disable-extensions")
@@ -113,7 +121,7 @@ def _build_chrome_options(minimal=False):
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     )
     prefs = {
-        "profile.managed_default_content_settings.images": 2,
+        "profile.managed_default_content_settings.images": 1,
         "profile.default_content_setting_values.notifications": 2,
         "profile.default_content_settings.popups": 0,
     }
@@ -412,6 +420,230 @@ def safe_click(driver, wait, xpath, description="element", timeout=15):
         print(f"Error clicking {description}: {e}")
         return False
 
+
+_paddle_ocr = None
+_paddle_ocr_lock = threading.Lock()
+
+
+def _get_paddle_ocr():
+    global _paddle_ocr
+    if PaddleOCR is None:
+        raise RuntimeError("PaddleOCR is not installed")
+    if _paddle_ocr is None:
+        try:
+            _paddle_ocr = PaddleOCR(
+                lang="en",
+                device="cpu",
+                enable_mkldnn=False,
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_textline_orientation=False,
+            )
+        except TypeError:
+            try:
+                _paddle_ocr = PaddleOCR(
+                    lang="en",
+                    use_angle_cls=False,
+                    enable_mkldnn=False,
+                    show_log=False,
+                )
+            except TypeError:
+                _paddle_ocr = PaddleOCR(lang="en", use_angle_cls=False, show_log=False)
+    return _paddle_ocr
+
+
+def _result_as_mapping(result):
+    if isinstance(result, dict):
+        return result.get("res", result)
+
+    payload = getattr(result, "res", None)
+    if payload is None:
+        payload = getattr(result, "json", None)
+        if callable(payload):
+            payload = payload()
+
+    if isinstance(payload, dict):
+        return payload.get("res", payload)
+
+    if hasattr(result, "rec_texts"):
+        return {
+            "rec_texts": getattr(result, "rec_texts", []),
+            "rec_scores": getattr(result, "rec_scores", []),
+        }
+    return {}
+
+
+def extract_captcha_text(image_array, confidence_threshold=0.5):
+    if not isinstance(image_array, np.ndarray):
+        image_array = np.asarray(image_array)
+    if image_array.size == 0:
+        return ""
+
+    with _paddle_ocr_lock:
+        ocr = _get_paddle_ocr()
+        if hasattr(ocr, "predict"):
+            results = ocr.predict(image_array)
+        else:
+            results = ocr.ocr(image_array, cls=False)
+
+    texts = []
+    for result in results or []:
+        payload = _result_as_mapping(result)
+        if payload:
+            recognized_texts = payload.get("rec_texts", [])
+            scores = payload.get("rec_scores", [])
+            for index, text in enumerate(recognized_texts):
+                score = scores[index] if index < len(scores) else 1.0
+                if text and float(score) >= confidence_threshold:
+                    texts.append(str(text).strip())
+            continue
+
+        legacy_lines = result if isinstance(result, list) else []
+        for line in legacy_lines:
+            if len(line) < 2 or not isinstance(line[1], (tuple, list)):
+                continue
+            text, score = line[1][0], line[1][1]
+            if text and float(score) >= confidence_threshold:
+                texts.append(str(text).strip())
+
+    return re.sub(r"[^A-Za-z0-9]", "", " ".join(texts)).strip()
+
+
+def _wait_captcha_loaded(driver, captcha_element, timeout=10):
+    WebDriverWait(driver, timeout).until(
+        lambda d: d.execute_script(
+            "var i=arguments[0];return i.complete && i.naturalWidth>0;",
+            captcha_element,
+        )
+    )
+    time.sleep(0.3)
+
+
+def get_captcha_image(driver, captcha_element):
+    _wait_captcha_loaded(driver, captcha_element)
+    driver.execute_script(
+        "arguments[0].scrollIntoView({block:'center'});",
+        captcha_element,
+    )
+    png = captcha_element.screenshot_as_png
+    return np.array(Image.open(io.BytesIO(png)).convert("RGB"))
+
+
+def _captcha_failed(driver):
+    try:
+        element = driver.find_element(By.ID, "WrongCaptchaError")
+        return "display: inline" in (element.get_attribute("style") or "")
+    except Exception:
+        return False
+
+
+def _refresh_captcha(driver, refresh_locator, captcha_locator):
+    if not refresh_locator:
+        return
+    try:
+        old_src = driver.find_element(*captcha_locator).get_attribute("src")
+        driver.find_element(*refresh_locator).click()
+        WebDriverWait(driver, 10).until(
+            lambda d: driver.find_element(*captcha_locator).get_attribute("src") != old_src
+        )
+        time.sleep(0.5)
+    except Exception:
+        pass
+
+
+def solve_captcha(
+    driver,
+    captcha_locator,
+    input_locator,
+    submit=False,
+    max_attempts=3,
+    refresh_locator=None,
+):
+    for attempt in range(1, max_attempts + 1):
+        print(f"[CAPTCHA] Attempt {attempt}/{max_attempts}")
+        try:
+            captcha_element = WebDriverWait(driver, 10).until(
+                EC.presence_of_element_located(captcha_locator)
+            )
+            src_before = captcha_element.get_attribute("src")
+            captcha_array = get_captcha_image(driver, captcha_element)
+            text = extract_captcha_text(captcha_array)
+            print(f"[CAPTCHA] OCR guess: {text!r}")
+
+            if not text:
+                _refresh_captcha(driver, refresh_locator, captcha_locator)
+                continue
+
+            captcha_element = driver.find_element(*captcha_locator)
+            if captcha_element.get_attribute("src") != src_before:
+                print("[CAPTCHA] Image changed during OCR, retrying")
+                continue
+
+            captcha_input = WebDriverWait(driver, 10).until(
+                EC.element_to_be_clickable(input_locator)
+            )
+            captcha_input.clear()
+            captcha_input.send_keys(text)
+            driver.execute_script(
+                """
+                const element = arguments[0];
+                for (const eventName of ['input', 'change', 'keyup', 'blur']) {
+                    element.dispatchEvent(new Event(eventName, {bubbles: true}));
+                }
+                """,
+                captcha_input,
+            )
+
+            if not submit:
+                return True
+
+            try:
+                driver.find_element(By.CSS_SELECTOR, "input.btnSubmit").click()
+            except Exception:
+                pass
+            time.sleep(2)
+            if not _captcha_failed(driver):
+                return True
+            _refresh_captcha(driver, refresh_locator, captcha_locator)
+        except Exception as e:
+            print(f"[CAPTCHA] OCR attempt failed: {e}")
+            _refresh_captcha(driver, refresh_locator, captcha_locator)
+
+    return False
+
+
+def click_get_details(driver, wait):
+    """Click the exact Get Details button and wait until it is enabled."""
+    def enabled_button(d):
+        button = d.find_element(By.ID, "getdetails")
+        disabled = button.get_attribute("disabled")
+        classes = button.get_attribute("class") or ""
+        if (
+            button.is_displayed()
+            and button.is_enabled()
+            and not disabled
+            and "ui-state-disabled" not in classes
+        ):
+            return button
+        return False
+
+    print("Waiting for Get Details button to be enabled...")
+    button = WebDriverWait(driver, 15).until(enabled_button)
+    driver.execute_script(
+        "arguments[0].scrollIntoView({block:'center'});",
+        button,
+    )
+    try:
+        button.click()
+    except Exception as click_error:
+        print(
+            f"[WARN] Native Get Details click failed: {click_error}; "
+            "using JavaScript fallback"
+        )
+        driver.execute_script("arguments[0].click();", button)
+    print("[OK] Get Details clicked")
+
+
 def get_vehicle_weight(driver):
     """Extract vehicle weight (GVW) from txt_laden_wt element."""
     weight = "0"
@@ -628,13 +860,28 @@ def process_single_vehicle(driver, wait, vehicle_no, idx, df):
                 input_element.send_keys(vehicle_no)
                 print("[OK] Vehicle number entered")
 
-            get_details_xpath = "//button[.//span[contains(text(), 'Get Details')]]"
             try:
-                get_details_btn = WebDriverWait(driver, 5).until(EC.element_to_be_clickable((By.XPATH, get_details_xpath)))
-                driver.execute_script("arguments[0].click();", get_details_btn)
-                print("[OK] Get Details clicked")
-            except:
-                safe_click(driver, wait, get_details_xpath, "Get Details button")
+                captcha_locator = (By.CSS_SELECTOR, "img[src*='DispplayCaptcha']")
+                WebDriverWait(driver, 3).until(
+                    EC.presence_of_element_located(captcha_locator)
+                )
+                captcha_solved = solve_captcha(
+                    driver,
+                    captcha_locator=captcha_locator,
+                    input_locator=(
+                        By.XPATH,
+                        "//img[contains(@src,'DispplayCaptcha')]/following::input[1]",
+                    ),
+                    submit=False,
+                    max_attempts=3,
+                    refresh_locator=(By.ID, "captcha_image_btn"),
+                )
+                if not captcha_solved:
+                    raise RuntimeError("Could not solve CAPTCHA")
+            except TimeoutException:
+                print("[INFO] CAPTCHA not present; continuing")
+
+            click_get_details(driver, wait)
 
             print("Waiting for vehicle details...")
             time.sleep(3)
